@@ -93,3 +93,29 @@ def get_recipe(recipe_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="unknown recipe")
     return _row_to_recipe(row)
+
+
+_SQLITE_MAX_INT = 2**63 - 1
+
+
+@app.get("/shopping-list")
+def shopping_list(ids: str):
+    tokens = [tok.strip() for tok in ids.split(",")]
+    if not all(tok.isascii() and tok.isdigit() for tok in tokens):
+        raise HTTPException(status_code=422, detail="ids must be comma-separated integers")
+    merged: list[str] = []
+    seen: set[str] = set()
+    with closing(get_db()) as conn:
+        for tok in tokens:
+            rid = int(tok)
+            row = None
+            if rid <= _SQLITE_MAX_INT:
+                row = conn.execute("SELECT * FROM recipes WHERE id = ?", (rid,)).fetchone()
+            if row is None:
+                raise HTTPException(status_code=404, detail="unknown recipe")
+            for ingredient in _row_to_recipe(row)["ingredients"]:
+                item = ingredient.strip()
+                if item and item not in seen:
+                    seen.add(item)
+                    merged.append(item)
+    return merged
