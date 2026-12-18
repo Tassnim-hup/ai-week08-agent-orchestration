@@ -1,3 +1,4 @@
+import pytest
 from fastapi.testclient import TestClient
 
 from main import app
@@ -28,3 +29,10 @@ def test_list_recipes():
 def test_unknown_recipe_404():
     r = client.get("/recipes/99999")
     assert r.status_code == 404
+
+
+@pytest.mark.parametrize("rid", [2**63, 10**30, -(2**63) - 1, -(10**30)])
+def test_get_recipe_id_outside_sqlite_range_404_not_500(rid):
+    r = client.get(f"/recipes/{rid}")
+    assert r.status_code == 404
+    assert r.json()["detail"] == "unknown recipe"

@@ -3,17 +3,11 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 
-import main
-from main import IngredientQuantityError, app, scale_ingredient
+from main import _UNICODE_FRACTIONS, IngredientQuantityError, app, scale_ingredient
 
 client = TestClient(app)
 
-
-@pytest.fixture(autouse=True)
-def _isolated_db(tmp_path, monkeypatch):
-    # Each test gets its own empty SQLite file, so test rows never reach recipes.db.
-    monkeypatch.setattr(main, "DB_PATH", tmp_path / "recipes.db")
-    main.init_db()
+TOO_LARGE_DETAIL = "ingredient quantity cannot be scaled safely"
 
 
 def _make(title: str, ingredients: list[str]) -> int:
@@ -66,17 +60,21 @@ def test_non_numeric_ingredient_unchanged():
     assert r.json()["ingredients"] == ["salt to taste", "4 onions"]
 
 
-def test_factor_omitted_defaults_to_one_and_keeps_text():
-    # factor 1 returns each ingredient verbatim: no fraction-to-decimal rewrite.
+def test_factor_omitted_defaults_to_one_and_normalises():
+    # factor defaults to 1, and factor 1 goes through the same rounding rule as any factor.
     rid = _make("Scaling Default Bread Zq6", ["1.5 cups flour", "1/2 tsp salt"])
     r = client.get(f"/recipes/{rid}/scaled")
     assert r.status_code == 200
-    assert r.json()["ingredients"] == ["1.5 cups flour", "1/2 tsp salt"]
+    assert r.json()["ingredients"] == ["1.5 cups flour", "0.5 tsp salt"]
 
 
-def test_factor_one_leaves_integers_decimals_and_mixed_unchanged():
+def test_factor_one_normalises_integers_decimals_and_mixed():
     ings = ["200 g flour", "1.50 cups milk", "1 1/2 cups water", "½ tsp salt"]
-    assert _scaled(ings, 1) == ings
+    assert _scaled(ings, 1) == ["200 g flour", "1.5 cups milk", "1.5 cups water", "0.5 tsp salt"]
+
+
+def test_factor_one_fraction_text_normalised():
+    assert _scaled(["1/2 tsp", "1 1/2 cup", "1/3 cup"], 1) == ["0.5 tsp", "1.5 cup", "0.33 cup"]
 
 
 def test_unknown_recipe_404():
@@ -149,7 +147,7 @@ def test_digit_string_beyond_python_limit_422_not_500():
     rid = _make("Scaling Digits Limit Zq13", ["9" * (limit + 1) + " eggs"])
     r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
     assert r.status_code == 422
-    assert r.json()["detail"] == "ingredient quantity too large to scale"
+    assert r.json()["detail"] == TOO_LARGE_DETAIL
 
 
 def test_fraction_denominator_beyond_python_limit_422_not_500():
@@ -160,7 +158,7 @@ def test_fraction_denominator_beyond_python_limit_422_not_500():
     rid = _make("Scaling Fraction Digits Zq18", ["1/" + "9" * (limit + 1) + " cup"])
     r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
     assert r.status_code == 422
-    assert r.json()["detail"] == "ingredient quantity too large to scale"
+    assert r.json()["detail"] == TOO_LARGE_DETAIL
 
 
 # --- helper: mixed numbers and Unicode fractions ------------------------------
@@ -171,6 +169,38 @@ def test_mixed_number_scaled():
 
 def test_helper_mixed_number_with_non_integer_result():
     assert scale_ingredient("2 3/4 cups milk", 2) == "5.5 cups milk"
+
+
+_UNICODE_FRACTION_X2 = {
+    "¼": "0.5", "½": "1", "¾": "1.5", "⅓": "0.67", "⅔": "1.33",
+    "⅛": "0.25", "⅜": "0.75", "⅝": "1.25", "⅞": "1.75",
+}
+
+
+def test_unicode_fraction_table_is_complete():
+    # Keeps the expected values above in step with the supported set in main.py.
+    assert set(_UNICODE_FRACTION_X2) == set(_UNICODE_FRACTIONS)
+
+
+@pytest.mark.parametrize("char", list(_UNICODE_FRACTIONS))
+def test_each_unicode_fraction_scaled(char):
+    assert scale_ingredient(f"{char} cup milk", 2) == f"{_UNICODE_FRACTION_X2[char]} cup milk"
+
+
+def test_multiple_fractions_before_unit_unchanged():
+    # A quantity followed by another fraction is left alone.
+    assert _scaled(["1/2 1/4 cup", "1 1/2 1/4 cup"], 2) == ["1/2 1/4 cup", "1 1/2 1/4 cup"]
+
+
+def test_bare_integer_then_integer_scales_first_only():
+    # Documented quirk: "2 3 eggs" reads as quantity "2" followed by text "3 eggs".
+    assert _scaled(["2 3 eggs"], 2) == ["4 3 eggs"]
+
+
+def test_trailing_newline_after_quantity_is_whitespace():
+    # A newline counts as the whitespace after the quantity, the same as a space.
+    assert scale_ingredient("2\n", 2) == "4\n"
+    assert scale_ingredient("2 ", 2) == "4 "
 
 
 def test_unicode_fractions_scaled():
@@ -319,19 +349,31 @@ def test_output_overflow_422_not_500():
     rid = _make("Scaling Output Overflow Zq15", ["1" * (limit - 300) + " eggs"])
     r = client.get(f"/recipes/{rid}/scaled", params={"factor": 1e308})
     assert r.status_code == 422
-    assert r.json()["detail"] == "ingredient quantity too large to scale"
+    assert r.json()["detail"] == TOO_LARGE_DETAIL
 
 
-def test_factor_one_bypasses_digit_limit():
-    # factor 1 returns text verbatim without parsing, so an over-limit quantity is kept.
-    # The same quantity at factor 2 is rejected with 422.
+def test_factor_one_does_not_bypass_digit_limit():
+    # The digit limit applies at every factor, including 1: an over-limit quantity is 422.
     limit = sys.get_int_max_str_digits()
     if limit == 0:
         pytest.skip("this Python has no int-to-str digit limit")
     ing = "9" * (limit + 1) + " eggs"
     rid = _make("Scaling Bypass Zq16", [ing])
-    assert client.get(f"/recipes/{rid}/scaled", params={"factor": 1}).json()["ingredients"] == [ing]
-    assert client.get(f"/recipes/{rid}/scaled", params={"factor": 2}).status_code == 422
+    for factor in (1, 2):
+        r = client.get(f"/recipes/{rid}/scaled", params={"factor": factor})
+        assert r.status_code == 422
+        assert r.json()["detail"] == TOO_LARGE_DETAIL
+
+
+def test_decimal_with_zeros_beyond_digit_limit_422():
+    # Zeros after the decimal point count toward the digit limit, even though the value is 1.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    rid = _make("Scaling Zero Decimal Zq19", ["1." + "0" * limit + " cup"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 422
+    assert r.json()["detail"] == TOO_LARGE_DETAIL
 
 
 # --- helper: factor validation ------------------------------------------------
@@ -374,3 +416,12 @@ def test_helper_fraction_denominator_beyond_limit_raises():
         pytest.skip("this Python has no int-to-str digit limit")
     with pytest.raises(IngredientQuantityError):
         scale_ingredient("1/" + "9" * (limit + 1) + " cup", 2)
+
+
+# --- endpoint: ids outside the SQLite 64-bit range are 404, never 500 ----------
+
+@pytest.mark.parametrize("rid", [2**63, 10**30, -(2**63) - 1, -(10**30)])
+def test_scaled_id_outside_sqlite_range_404_not_500(rid):
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 404
+    assert r.json()["detail"] == "unknown recipe"

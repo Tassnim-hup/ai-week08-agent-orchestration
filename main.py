@@ -25,6 +25,10 @@ from pydantic import BaseModel
 
 BASE = Path(__file__).parent
 DB_PATH = BASE / "recipes.db"
+# SQLite INTEGER is signed 64-bit. Passing a larger Python int to sqlite3 raises
+# OverflowError (an HTTP 500), so ids outside this range are treated as unknown.
+_SQLITE_MIN_INT = -(2**63)
+_SQLITE_MAX_INT = 2**63 - 1
 
 app = FastAPI(title="Recipe Box")
 
@@ -93,10 +97,18 @@ def list_recipes(tag: str | None = None):
     return recipes
 
 
+def _fetch_recipe_row(conn: sqlite3.Connection, recipe_id: int) -> sqlite3.Row | None:
+    """Return the recipe row, or None if no row matches. An id outside the SQLite
+    64-bit range cannot match any row, so it is not sent to the database."""
+    if not _SQLITE_MIN_INT <= recipe_id <= _SQLITE_MAX_INT:
+        return None
+    return conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+
+
 @app.get("/recipes/{recipe_id}")
 def get_recipe(recipe_id: int):
     with closing(get_db()) as conn:
-        row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+        row = _fetch_recipe_row(conn, recipe_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown recipe")
     return _row_to_recipe(row)
@@ -124,7 +136,7 @@ _LEADING_QTY_RE = re.compile(
     r"|[0-9]+/[0-9]+"
     r"|[0-9]+(?:\.[0-9]+)?"
     r"|\.[0-9]+)"
-    rf"(?=\s|$)(?!\s+(?:[0-9]+/|[{_UNICODE_FRACTION_CHARS}]))"
+    rf"(?=\s|\Z)(?!\s+(?:[0-9]+/|[{_UNICODE_FRACTION_CHARS}]))"
 )
 
 
@@ -172,10 +184,9 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
 
     Decisions:
     - factor must be finite and > 0, else ValueError (the endpoint validates this first).
-    - factor == 1 returns the ingredient text verbatim, with no parsing and no digit
-      limit check, so "1/2 tsp" stays "1/2 tsp", "1.50" stays "1.50", and a 5000-digit
-      quantity is returned unchanged. The endpoint returns 422 for that quantity at any
-      other factor.
+    - Every factor, including 1, goes through the same parse-and-round rule, so at
+      factor 1 "1/2 tsp" becomes "0.5 tsp", "1.50 cups" becomes "1.5 cups", and "1 1/2"
+      becomes "1.5". Ingredients whose quantity is too large are rejected at every factor.
     - Supported leading quantities: integers, decimals, ".5", fractions "1/2", mixed
       numbers "1 1/2" (any whitespace between the parts), and the Unicode fractions
       ¼ ½ ¾ ⅓ ⅔ ⅛ ⅜ ⅝ ⅞, alone or after a whole number ("1½"). Others, such as ⅕, are
@@ -183,20 +194,22 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
     - Not scaled, left unchanged: ranges ("2-3 eggs"), negatives ("-2 eggs", "-0.5 tsp"),
       leading whitespace (" 2 eggs", " ½ cup"), zero-denominator fractions ("1/0 cup",
       "1 1/0 cup"), no-space suffixes ("1/2cup", "1 1/2cup", "2x"), a quantity followed by
-      another fraction ("1/2 1/4 cup"), "5." (a decimal needs digits after the dot), and
-      numbers not at the start ("salt, 2 pinches").
+      another fraction ("1/2 1/4 cup", "1 1/2 1/4 cup"), "5." (a decimal needs digits after
+      the dot), and numbers not at the start ("salt, 2 pinches").
+    - Known quirk, kept: a bare integer followed by a space and another integer is scaled
+      only on the first number, so "2 3 eggs" x 2 -> "4 3 eggs".
     - factor is read through its shortest repr, so 1.015 means exactly 1.015 (not the
       nearby binary float): "1 egg" x 1.015 -> "1.02", x 1.005 -> "1.01".
     - Results round as in _format_qty, so tiny factors can yield "0" (e.g. "1 egg"
       x 1e-9 -> "0 egg").
     Raises IngredientQuantityError if the input quantity has more digits than
-    sys.get_int_max_str_digits allows, or if the scaled quantity does. Both checks run
-    before any int conversion, so the endpoint never returns 500 for these.
+    sys.get_int_max_str_digits allows (counting every digit in the quantity, including
+    zeros after a decimal point), or if the scaled quantity does. Both checks run before
+    any int conversion, so the endpoint never returns 500 for these. The endpoint reports
+    this as 422 "ingredient quantity cannot be scaled safely".
     """
     if not math.isfinite(factor) or factor <= 0:
         raise ValueError("factor must be finite and positive")
-    if factor == 1:
-        return ingredient
     m = _LEADING_QTY_RE.match(ingredient)
     if m is None:
         return ingredient
@@ -218,24 +231,25 @@ def get_scaled_recipe(
 ):
     """Return the recipe with each leading ingredient quantity multiplied by factor.
 
-    factor defaults to 1 and must be finite and > 0, else 422. factor=1 returns the
-    ingredient text verbatim ("1/2 tsp" stays "1/2 tsp"); any other factor normalises the
-    scaled quantity ("1/2 tsp" x 2 -> "1 tsp"). 404 for an unknown id; 422 if a quantity
-    is too large to scale.
+    factor is a float query parameter; an integer such as "2" is accepted and read as 2.0.
+    It defaults to 1 and must be finite and > 0, else 422. Every factor, including 1, uses
+    the same normalising rule ("1/2 tsp" x 1 -> "0.5 tsp", "1/2 tsp" x 2 -> "1 tsp").
+    Quantities are rounded as described in scale_ingredient. 404 for an unknown id
+    (including an id outside the SQLite 64-bit range). 422 with detail
+    "ingredient quantity cannot be scaled safely" if a quantity has too many digits to
+    scale at any factor, which can happen for a very long number or an output that
+    would be too long. Never 500.
     """
     with closing(get_db()) as conn:
-        row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+        row = _fetch_recipe_row(conn, recipe_id)
     if row is None:
         raise HTTPException(status_code=404, detail="unknown recipe")
     recipe = _row_to_recipe(row)
     try:
         recipe["ingredients"] = [scale_ingredient(ing, factor) for ing in recipe["ingredients"]]
     except IngredientQuantityError:
-        raise HTTPException(status_code=422, detail="ingredient quantity too large to scale")
+        raise HTTPException(status_code=422, detail="ingredient quantity cannot be scaled safely")
     return recipe
-
-
-_SQLITE_MAX_INT = 2**63 - 1
 
 
 @app.get("/shopping-list")
