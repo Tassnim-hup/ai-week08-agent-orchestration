@@ -11,11 +11,13 @@ Test:
     pytest
 """
 import json
+import re
 import sqlite3
 from contextlib import closing
+from fractions import Fraction
 from pathlib import Path
 
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI, HTTPException, Query
 from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
@@ -96,6 +98,44 @@ def get_recipe(recipe_id: int):
     if row is None:
         raise HTTPException(status_code=404, detail="unknown recipe")
     return _row_to_recipe(row)
+
+
+# Leading quantity: a fraction "1/2", a decimal "1.5" / ".5", or an integer "200".
+# Must be followed by whitespace or end of string, so "2x" is left alone.
+_LEADING_QTY_RE = re.compile(r"^(\d+/\d+|\d+(?:\.\d+)?|\.\d+)(?=\s|$)")
+
+
+def _format_qty(value: float) -> str:
+    rounded = round(value, 2)
+    if rounded == int(rounded):
+        return str(int(rounded))
+    return f"{rounded:.2f}".rstrip("0").rstrip(".")
+
+
+def scale_ingredient(ingredient: str, factor: float) -> str:
+    """Multiply the leading quantity of an ingredient by factor; keep the rest unchanged."""
+    m = _LEADING_QTY_RE.match(ingredient)
+    if m is None:
+        return ingredient
+    try:
+        qty = float(Fraction(m.group(1)))
+    except ZeroDivisionError:  # e.g. "1/0 cup": leave as written
+        return ingredient
+    return _format_qty(qty * factor) + ingredient[m.end():]
+
+
+@app.get("/recipes/{recipe_id}/scaled")
+def get_scaled_recipe(
+    recipe_id: int,
+    factor: float = Query(default=1.0, gt=0, allow_inf_nan=False),
+):
+    with closing(get_db()) as conn:
+        row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
+    if row is None:
+        raise HTTPException(status_code=404, detail="unknown recipe")
+    recipe = _row_to_recipe(row)
+    recipe["ingredients"] = [scale_ingredient(ing, factor) for ing in recipe["ingredients"]]
+    return recipe
 
 
 _SQLITE_MAX_INT = 2**63 - 1
