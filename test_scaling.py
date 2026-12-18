@@ -148,9 +148,27 @@ def test_unicode_fractions_scaled():
     ]
 
 
-def test_unicode_fraction_unspaced_suffix_unchanged():
+def test_helper_unicode_fraction_unspaced_suffix_unchanged():
     # "½cup" has no whitespace after the quantity, so it is left alone like "2x".
     assert scale_ingredient("½cup milk", 2) == "½cup milk"
+
+
+def test_helper_mixed_number_tab_and_newline_scaled():
+    # Any whitespace separates the parts of a mixed number, not only a space.
+    assert scale_ingredient("1\t1/2 cups flour", 2) == "3 cups flour"
+    assert scale_ingredient("1\n1/2 cups flour", 2) == "3 cups flour"
+
+
+def test_mixed_number_tab_and_newline_endpoint_not_422():
+    assert _scaled(["1\t1/2 cups flour", "1\n1/2 cups flour"], 2) == [
+        "3 cups flour",
+        "3 cups flour",
+    ]
+
+
+def test_unsupported_vulgar_fraction_unchanged():
+    # ⅕ ⅖ ⅗ ⅙ ⅚ are not in the supported set, so they are not scaled.
+    assert _scaled(["⅕ cup milk"], 2) == ["⅕ cup milk"]
 
 
 # --- helper: ranges, negatives, leading zeros, leading dot --------------------
@@ -172,20 +190,83 @@ def test_leading_dot_decimal_scaled():
     assert _scaled([".5 cup sugar"], 2) == ["1 cup sugar"]
 
 
+def test_negative_decimal_unchanged():
+    assert _scaled(["-0.5 tsp salt"], 2) == ["-0.5 tsp salt"]
+
+
+def test_trailing_dot_number_unchanged():
+    # A decimal needs digits after the dot, so "5." is not a quantity.
+    assert _scaled(["5. eggs"], 2) == ["5. eggs"]
+
+
+def test_mid_string_number_unchanged():
+    assert _scaled(["salt, 2 pinches"], 2) == ["salt, 2 pinches"]
+
+
+def test_fraction_without_space_before_unit_unchanged():
+    assert _scaled(["1/2cup milk"], 2) == ["1/2cup milk"]
+
+
+def test_zero_denominator_endpoint_unchanged():
+    assert _scaled(["1/0 cup", "1 1/0 cup"], 2) == ["1/0 cup", "1 1/0 cup"]
+
+
 # --- helper: rounding and tiny factors ----------------------------------------
 
-def test_rounding_half_up_at_0_005():
+def test_helper_rounding_half_up_at_0_005():
     # Exact arithmetic: 0.0025 * 2 = 0.005 exactly, which rounds half-up to 0.01.
     assert scale_ingredient("0.0025 tsp salt", 2) == "0.01 tsp salt"
 
 
-def test_rounding_below_half_cent_becomes_zero():
+def test_helper_rounding_below_half_cent_becomes_zero():
     assert scale_ingredient("0.0024 tsp salt", 2) == "0 tsp salt"
 
 
 def test_tiny_factor_rounds_to_zero():
     # Documented behaviour: a result under 0.005 is shown as "0".
     assert _scaled(["1 egg"], 1e-9) == ["0 egg"]
+
+
+def test_subnormal_factor_rounds_to_zero():
+    assert _scaled(["1 egg"], 5e-324) == ["0 egg"]
+
+
+def test_underflow_factor_422():
+    # "1e-400" parses to 0.0 as a float, which fails gt=0.
+    rid = _make("Scaling Underflow Zq14", ["1 egg"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": "1e-400"})
+    assert r.status_code == 422
+
+
+def test_output_overflow_422_not_500():
+    # Input is under the digit limit, but the scaled result is over it.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    rid = _make("Scaling Output Overflow Zq15", ["1" * (limit - 300) + " eggs"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 1e308})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "ingredient quantity too large to scale"
+
+
+def test_factor_one_bypasses_digit_limit():
+    # factor 1 returns text verbatim without parsing, so an over-limit quantity is kept.
+    # The same quantity at factor 2 is rejected with 422.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    ing = "9" * (limit + 1) + " eggs"
+    rid = _make("Scaling Bypass Zq16", [ing])
+    assert client.get(f"/recipes/{rid}/scaled", params={"factor": 1}).json()["ingredients"] == [ing]
+    assert client.get(f"/recipes/{rid}/scaled", params={"factor": 2}).status_code == 422
+
+
+# --- helper: factor validation ------------------------------------------------
+
+@pytest.mark.parametrize("factor", [float("inf"), float("-inf"), float("nan"), 0, -2])
+def test_helper_invalid_factor_raises_value_error(factor):
+    with pytest.raises(ValueError):
+        scale_ingredient("1 egg", factor)
 
 
 # --- helper: edge cases (split so failures are readable) ----------------------

@@ -101,19 +101,21 @@ def get_recipe(recipe_id: int):
     return _row_to_recipe(row)
 
 
-# Leading quantity, tried in order so the longest form wins:
-#   mixed number "1 1/2", Unicode vulgar fraction "½" / "1½" / "1 ½",
-#   fraction "1/2", integer "200", decimal "1.5", leading-dot decimal ".5".
-# Must be followed by whitespace or end of string, so "2x" and "2-3" are left alone.
-# A leading minus sign is not matched, so "-2 eggs" is left alone too.
+# Supported Unicode vulgar fractions. Others, e.g. "⅕" "⅖" "⅗" "⅙" "⅚", are not
+# scaled and stay unchanged. The regex character class is built from this dict.
 _UNICODE_FRACTIONS = {
     "¼": Fraction(1, 4), "½": Fraction(1, 2), "¾": Fraction(3, 4),
     "⅓": Fraction(1, 3), "⅔": Fraction(2, 3),
     "⅛": Fraction(1, 8), "⅜": Fraction(3, 8), "⅝": Fraction(5, 8), "⅞": Fraction(7, 8),
 }
+# Leading quantity, tried in order so the longest form wins:
+#   mixed number "1 1/2" (any whitespace between the parts), Unicode vulgar fraction
+#   "½" / "1½" / "1 ½", fraction "1/2", integer "200", decimal "1.5", leading-dot ".5".
+# Must be followed by whitespace or end of string, so "2x", "2-3" and "5." are left alone.
+# A leading minus sign is not matched, so "-2 eggs" is left alone too.
 _LEADING_QTY_RE = re.compile(
     r"^([0-9]+\s+[0-9]+/[0-9]+"
-    r"|[0-9]*\s*[¼½¾⅓⅔⅛⅜⅝⅞]"
+    rf"|[0-9]*\s*[{''.join(_UNICODE_FRACTIONS)}]"
     r"|[0-9]+/[0-9]+"
     r"|[0-9]+(?:\.[0-9]+)?"
     r"|\.[0-9]+)"
@@ -135,7 +137,7 @@ def _parse_qty(token: str) -> Fraction:
     if token[-1] in _UNICODE_FRACTIONS:
         whole = token[:-1].strip()
         return (Fraction(whole) if whole else Fraction(0)) + _UNICODE_FRACTIONS[token[-1]]
-    if " " in token:  # mixed number, e.g. "1 1/2"
+    if len(token.split()) == 2:  # mixed number, e.g. "1 1/2", "1\t1/2", "1\n1/2"
         whole, frac = token.split()
         return Fraction(whole) + Fraction(frac)
     return Fraction(token)
@@ -160,16 +162,26 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
     """Multiply the leading quantity of an ingredient by factor; keep the rest unchanged.
 
     Decisions:
-    - factor == 1 returns the ingredient text verbatim, so "1/2 tsp" stays "1/2 tsp"
-      and "1.50" stays "1.50" (no fraction-to-decimal rewrite for the default factor).
+    - factor must be finite and > 0, else ValueError (the endpoint validates this first).
+    - factor == 1 returns the ingredient text verbatim, with no parsing and no digit
+      limit check, so "1/2 tsp" stays "1/2 tsp", "1.50" stays "1.50", and a 5000-digit
+      quantity is returned unchanged. The endpoint returns 422 for that quantity at any
+      other factor.
     - Supported leading quantities: integers, decimals, ".5", fractions "1/2", mixed
-      numbers "1 1/2", and Unicode fractions "½", "1½". Leading zeros are accepted.
-    - Ranges ("2-3 eggs") and negatives ("-2 eggs") are not scaled and stay unchanged.
-    - Zero-denominator fractions ("1/0 cup") stay unchanged.
+      numbers "1 1/2" (any whitespace between the parts), and the Unicode fractions
+      ¼ ½ ¾ ⅓ ⅔ ⅛ ⅜ ⅝ ⅞, alone or after a whole number ("1½"). Others, such as ⅕, are
+      not scaled. Leading zeros are accepted.
+    - Not scaled, left unchanged: ranges ("2-3 eggs"), negatives ("-2 eggs", "-0.5 tsp"),
+      zero-denominator fractions ("1/0 cup", "1 1/0 cup"), no-space suffixes ("1/2cup",
+      "2x"), "5." (a decimal needs digits after the dot), and numbers not at the start
+      ("salt, 2 pinches").
     - Results round as in _format_qty, so tiny factors can yield "0" (e.g. "1 egg"
       x 1e-9 -> "0 egg").
-    Raises IngredientQuantityError if the quantity cannot be converted (huge digit string).
+    Raises IngredientQuantityError if the result's digits exceed Python's int-to-str
+    limit (sys.get_int_max_str_digits), for the input quantity or the scaled result.
     """
+    if not math.isfinite(factor) or factor <= 0:
+        raise ValueError("factor must be finite and positive")
     if factor == 1:
         return ingredient
     m = _LEADING_QTY_RE.match(ingredient)
@@ -180,7 +192,11 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
         return _format_qty(qty * Fraction(factor)) + ingredient[m.end():]
     except ZeroDivisionError:  # e.g. "1/0 cup": leave as written
         return ingredient
-    except ValueError as exc:  # int-to-str digit limit exceeded
+    except ValueError as exc:
+        # The regex guarantees a well-formed token, so the only ValueError reachable here
+        # is the int-to-str digit limit. Anything else is a bug and must not be masked.
+        if "digits" not in str(exc):
+            raise
         raise IngredientQuantityError(ingredient) from exc
 
 
