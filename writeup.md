@@ -80,11 +80,11 @@ run. Without those, the critic is just a second opinion.
 
 ## Open items
 
-Fixed after sign-off:
+All items from the sign-off review are now handled:
 - Repeated ids in `/shopping-list` are de-duplicated and tested.
 - Empty tokens (for example `1,,`) return 422 and are tested.
 - Non-ASCII digits (for example Arabic-Indic one) return 422 and are tested.
+- Digit-limit boundaries are tested: exactly the limit scales at factor 1, and doubling it returns 422.
+- "2 3 eggs" scales only the first number (`4 3 eggs`). This is intended and covered by `test_bare_integer_then_integer_scales_first_only`.
 
-Still open:
-- Boundary tests for the digit limit are still missing.
-- The input "2 3 eggs" is a known quirk: it is left as is and not covered by a test.
+Remaining limits: scaling is text-based and handles the formats listed in `scale_ingredient`. Other formats are returned unchanged.

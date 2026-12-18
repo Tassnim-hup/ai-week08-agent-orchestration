@@ -425,3 +425,26 @@ def test_scaled_id_outside_sqlite_range_404_not_500(rid):
     r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
     assert r.status_code == 404
     assert r.json()["detail"] == "unknown recipe"
+
+
+def test_quantity_at_digit_limit_factor_one_scales():
+    # Exactly `limit` digits is allowed: 10**limit - 1 still fits the str() limit.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    ing = "9" * limit + " eggs"
+    rid = _make("Scaling Boundary Ok Zq20", [ing])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 1})
+    assert r.status_code == 200
+    assert r.json()["ingredients"] == [ing]
+
+
+def test_quantity_at_digit_limit_doubling_overflows_limit_422():
+    # 9…9 (limit digits) * 2 = 1…8 (limit + 1 digits): the result is over the limit.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    rid = _make("Scaling Boundary Double Zq20", ["9" * limit + " eggs"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 422
+    assert r.json()["detail"] == TOO_LARGE_DETAIL
