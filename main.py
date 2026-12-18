@@ -14,6 +14,7 @@ import json
 import math
 import re
 import sqlite3
+import sys
 from contextlib import closing
 from fractions import Fraction
 from pathlib import Path
@@ -110,16 +111,20 @@ _UNICODE_FRACTIONS = {
 }
 # Leading quantity, tried in order so the longest form wins:
 #   mixed number "1 1/2" (any whitespace between the parts), Unicode vulgar fraction
-#   "½" / "1½" / "1 ½", fraction "1/2", integer "200", decimal "1.5", leading-dot ".5".
+#   "½" / "1½" / "1 ½" (a whole number is required before any whitespace; " ½" is not
+#   matched), fraction "1/2", integer "200", decimal "1.5", leading-dot ".5".
 # Must be followed by whitespace or end of string, so "2x", "2-3" and "5." are left alone.
-# A leading minus sign is not matched, so "-2 eggs" is left alone too.
+# The trailing guard leaves a quantity unchanged when another fraction follows it, so
+# "1 1/2cup" and "2 ½cup" are not read as "1" with a stray fraction after it.
+# A leading minus sign or whitespace is not matched, so "-2 eggs" and " 2 eggs" are left alone.
+_UNICODE_FRACTION_CHARS = "".join(_UNICODE_FRACTIONS)
 _LEADING_QTY_RE = re.compile(
     r"^([0-9]+\s+[0-9]+/[0-9]+"
-    rf"|[0-9]*\s*[{''.join(_UNICODE_FRACTIONS)}]"
+    rf"|(?:[0-9]+\s*)?[{_UNICODE_FRACTION_CHARS}]"
     r"|[0-9]+/[0-9]+"
     r"|[0-9]+(?:\.[0-9]+)?"
     r"|\.[0-9]+)"
-    r"(?=\s|$)"
+    rf"(?=\s|$)(?!\s+(?:[0-9]+/|[{_UNICODE_FRACTION_CHARS}]))"
 )
 
 
@@ -149,10 +154,14 @@ def _format_qty(value: Fraction) -> str:
     Rounding contract: round half-up to 2 decimal places, exactly (ties go up, so
     0.005 -> "0.01"; no binary float error). Whole results print with no decimal point
     ("3"); otherwise trailing zeros are stripped ("2.25", "0.5"). Values below 0.005
-    round to "0".
+    round to "0". Raises IngredientQuantityError if the whole part has more digits than
+    sys.get_int_max_str_digits allows, so the str() call below cannot fail.
     """
     hundredths = math.floor(value * 100 + Fraction(1, 2))
     whole, frac = divmod(hundredths, 100)
+    limit = sys.get_int_max_str_digits()
+    if limit and whole >= 10**limit:  # str(whole) would have more than `limit` digits
+        raise IngredientQuantityError("scaled quantity has too many digits")
     if frac == 0:
         return str(whole)
     return f"{whole}.{frac:02d}".rstrip("0")
@@ -172,13 +181,17 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
       ¼ ½ ¾ ⅓ ⅔ ⅛ ⅜ ⅝ ⅞, alone or after a whole number ("1½"). Others, such as ⅕, are
       not scaled. Leading zeros are accepted.
     - Not scaled, left unchanged: ranges ("2-3 eggs"), negatives ("-2 eggs", "-0.5 tsp"),
-      zero-denominator fractions ("1/0 cup", "1 1/0 cup"), no-space suffixes ("1/2cup",
-      "2x"), "5." (a decimal needs digits after the dot), and numbers not at the start
-      ("salt, 2 pinches").
+      leading whitespace (" 2 eggs", " ½ cup"), zero-denominator fractions ("1/0 cup",
+      "1 1/0 cup"), no-space suffixes ("1/2cup", "1 1/2cup", "2x"), a quantity followed by
+      another fraction ("1/2 1/4 cup"), "5." (a decimal needs digits after the dot), and
+      numbers not at the start ("salt, 2 pinches").
+    - factor is read through its shortest repr, so 1.015 means exactly 1.015 (not the
+      nearby binary float): "1 egg" x 1.015 -> "1.02", x 1.005 -> "1.01".
     - Results round as in _format_qty, so tiny factors can yield "0" (e.g. "1 egg"
       x 1e-9 -> "0 egg").
-    Raises IngredientQuantityError if the result's digits exceed Python's int-to-str
-    limit (sys.get_int_max_str_digits), for the input quantity or the scaled result.
+    Raises IngredientQuantityError if the input quantity has more digits than
+    sys.get_int_max_str_digits allows, or if the scaled quantity does. Both checks run
+    before any int conversion, so the endpoint never returns 500 for these.
     """
     if not math.isfinite(factor) or factor <= 0:
         raise ValueError("factor must be finite and positive")
@@ -187,17 +200,15 @@ def scale_ingredient(ingredient: str, factor: float) -> str:
     m = _LEADING_QTY_RE.match(ingredient)
     if m is None:
         return ingredient
+    limit = sys.get_int_max_str_digits()
+    if limit and sum(ch in "0123456789" for ch in m.group(1)) > limit:
+        raise IngredientQuantityError(ingredient)
     try:
         qty = _parse_qty(m.group(1))
-        return _format_qty(qty * Fraction(factor)) + ingredient[m.end():]
     except ZeroDivisionError:  # e.g. "1/0 cup": leave as written
         return ingredient
-    except ValueError as exc:
-        # The regex guarantees a well-formed token, so the only ValueError reachable here
-        # is the int-to-str digit limit. Anything else is a bug and must not be masked.
-        if "digits" not in str(exc):
-            raise
-        raise IngredientQuantityError(ingredient) from exc
+    scale = Fraction(repr(float(factor)))  # shortest round-trip decimal, exact
+    return _format_qty(qty * scale) + ingredient[m.end():]
 
 
 @app.get("/recipes/{recipe_id}/scaled")
@@ -205,6 +216,13 @@ def get_scaled_recipe(
     recipe_id: int,
     factor: float = Query(default=1.0, gt=0, allow_inf_nan=False),
 ):
+    """Return the recipe with each leading ingredient quantity multiplied by factor.
+
+    factor defaults to 1 and must be finite and > 0, else 422. factor=1 returns the
+    ingredient text verbatim ("1/2 tsp" stays "1/2 tsp"); any other factor normalises the
+    scaled quantity ("1/2 tsp" x 2 -> "1 tsp"). 404 for an unknown id; 422 if a quantity
+    is too large to scale.
+    """
     with closing(get_db()) as conn:
         row = conn.execute("SELECT * FROM recipes WHERE id = ?", (recipe_id,)).fetchone()
     if row is None:

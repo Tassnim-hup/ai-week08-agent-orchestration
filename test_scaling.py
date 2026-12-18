@@ -3,9 +3,17 @@ import sys
 import pytest
 from fastapi.testclient import TestClient
 
+import main
 from main import IngredientQuantityError, app, scale_ingredient
 
 client = TestClient(app)
+
+
+@pytest.fixture(autouse=True)
+def _isolated_db(tmp_path, monkeypatch):
+    # Each test gets its own empty SQLite file, so test rows never reach recipes.db.
+    monkeypatch.setattr(main, "DB_PATH", tmp_path / "recipes.db")
+    main.init_db()
 
 
 def _make(title: str, ingredients: list[str]) -> int:
@@ -77,7 +85,22 @@ def test_unknown_recipe_404():
     assert r.json()["detail"] == "unknown recipe"
 
 
-# --- endpoint: factor validation ----------------------------------------------
+def test_recipe_with_no_ingredients_returns_empty_list():
+    assert _scaled([], 2) == []
+
+
+# --- endpoint: path and factor validation -------------------------------------
+
+def test_non_integer_recipe_id_422():
+    r = client.get("/recipes/abc/scaled", params={"factor": 2})
+    assert r.status_code == 422
+
+
+def test_factor_empty_string_422():
+    rid = _make("Scaling Empty Factor Zq17", ["1 egg"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": ""})
+    assert r.status_code == 422
+
 
 def test_factor_zero_422():
     rid = _make("Scaling Zero Pie Zq7", ["1 egg"])
@@ -107,10 +130,10 @@ def test_factor_non_finite_422(factor):
 # --- endpoint: large results never 500 ----------------------------------------
 
 def test_huge_factor_scales_exactly_not_500():
-    # 1e308 is a finite float; the result is exact and needs no float arithmetic.
+    # factor 1e308 is read as its shortest decimal repr, i.e. exactly 10**308.
     r = client.get(f"/recipes/{_make('Scaling Huge Zq11', ['10 g x'])}/scaled", params={"factor": 1e308})
     assert r.status_code == 200
-    assert r.json()["ingredients"] == [f"{10 * int(1e308)} g x"]
+    assert r.json()["ingredients"] == [f"{10 * 10**308} g x"]
 
 
 def test_long_digit_string_scales_exactly_not_500():
@@ -129,13 +152,24 @@ def test_digit_string_beyond_python_limit_422_not_500():
     assert r.json()["detail"] == "ingredient quantity too large to scale"
 
 
+def test_fraction_denominator_beyond_python_limit_422_not_500():
+    # Same limit, different parse path: the digits sit in a fraction denominator.
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    rid = _make("Scaling Fraction Digits Zq18", ["1/" + "9" * (limit + 1) + " cup"])
+    r = client.get(f"/recipes/{rid}/scaled", params={"factor": 2})
+    assert r.status_code == 422
+    assert r.json()["detail"] == "ingredient quantity too large to scale"
+
+
 # --- helper: mixed numbers and Unicode fractions ------------------------------
 
 def test_mixed_number_scaled():
     assert _scaled(["1 1/2 cups flour"], 2) == ["3 cups flour"]
 
 
-def test_mixed_number_with_non_integer_result():
+def test_helper_mixed_number_with_non_integer_result():
     assert scale_ingredient("2 3/4 cups milk", 2) == "5.5 cups milk"
 
 
@@ -153,17 +187,42 @@ def test_helper_unicode_fraction_unspaced_suffix_unchanged():
     assert scale_ingredient("½cup milk", 2) == "½cup milk"
 
 
+def test_helper_mixed_number_no_space_suffix_unchanged():
+    # "1 1/2cup" is not "1" plus a stray fraction: the whole quantity is left alone.
+    assert scale_ingredient("1 1/2cup milk", 2) == "1 1/2cup milk"
+    assert scale_ingredient("1 1/2cup", 2) == "1 1/2cup"
+
+
+def test_endpoint_mixed_number_no_space_suffix_unchanged():
+    assert _scaled(["1 1/2cup", "1 1/2cup milk", "2 ½cup"], 2) == [
+        "1 1/2cup",
+        "1 1/2cup milk",
+        "2 ½cup",
+    ]
+
+
 def test_helper_mixed_number_tab_and_newline_scaled():
     # Any whitespace separates the parts of a mixed number, not only a space.
     assert scale_ingredient("1\t1/2 cups flour", 2) == "3 cups flour"
     assert scale_ingredient("1\n1/2 cups flour", 2) == "3 cups flour"
 
 
-def test_mixed_number_tab_and_newline_endpoint_not_422():
+def test_endpoint_mixed_number_tab_and_newline_scaled():
     assert _scaled(["1\t1/2 cups flour", "1\n1/2 cups flour"], 2) == [
         "3 cups flour",
         "3 cups flour",
     ]
+
+
+def test_leading_whitespace_ingredient_unchanged():
+    # Leading whitespace is not stripped, so the quantity is not matched, for any form.
+    ings = [" ½ cup milk", " 2 eggs", "\t1/2 tsp salt", " 1 1/2 cups water"]
+    assert _scaled(ings, 2) == ings
+
+
+def test_helper_leading_whitespace_unchanged():
+    assert scale_ingredient(" ½ cup milk", 2) == " ½ cup milk"
+    assert scale_ingredient(" 2 eggs", 2) == " 2 eggs"
 
 
 def test_unsupported_vulgar_fraction_unchanged():
@@ -220,6 +279,20 @@ def test_helper_rounding_half_up_at_0_005():
 
 def test_helper_rounding_below_half_cent_becomes_zero():
     assert scale_ingredient("0.0024 tsp salt", 2) == "0 tsp salt"
+
+
+def test_helper_decimal_factor_tie_1_015_rounds_up():
+    # 1.015 is a tie at the second decimal. Read as the decimal 1.015, not the binary float
+    # (which sits just below it), so it rounds half-up to 1.02.
+    assert scale_ingredient("1 egg", 1.015) == "1.02 egg"
+
+
+def test_helper_decimal_factor_tie_1_005_rounds_up():
+    assert scale_ingredient("1 egg", 1.005) == "1.01 egg"
+
+
+def test_endpoint_decimal_factor_tie_rounds_up():
+    assert _scaled(["1 egg"], 1.015) == ["1.02 egg"]
 
 
 def test_tiny_factor_rounds_to_zero():
@@ -293,3 +366,11 @@ def test_helper_digit_string_beyond_limit_raises():
         pytest.skip("this Python has no int-to-str digit limit")
     with pytest.raises(IngredientQuantityError):
         scale_ingredient("9" * (limit + 1) + " eggs", 2)
+
+
+def test_helper_fraction_denominator_beyond_limit_raises():
+    limit = sys.get_int_max_str_digits()
+    if limit == 0:
+        pytest.skip("this Python has no int-to-str digit limit")
+    with pytest.raises(IngredientQuantityError):
+        scale_ingredient("1/" + "9" * (limit + 1) + " cup", 2)
