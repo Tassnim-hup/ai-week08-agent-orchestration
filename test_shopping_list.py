@@ -53,3 +53,22 @@ def test_shopping_list_non_integer_id_422():
     for bad in [f"{a},abc", f"{a},1.5", f"{a},,", "", f"{a}, 2x"]:
         r = client.get("/shopping-list", params={"ids": bad})
         assert r.status_code == 422, bad
+
+
+def test_shopping_list_repeated_id_is_not_double_counted():
+    a = _make("SLTest Repeat Qz1", ["flour", "milk"])
+    r = client.get("/shopping-list", params={"ids": f"{a},{a}"})
+    assert r.status_code == 200
+    assert r.json() == ["flour", "milk"]
+
+
+def test_shopping_list_empty_token_422():
+    a = _make("SLTest Empty Token Qz1", ["flour"])
+    r = client.get("/shopping-list", params={"ids": f"{a},,"})
+    assert r.status_code == 422
+
+
+def test_shopping_list_non_ascii_digits_422():
+    # Arabic-Indic digit one is a Unicode digit, but not an ASCII integer id.
+    r = client.get("/shopping-list", params={"ids": "١"})
+    assert r.status_code == 422
